@@ -1,40 +1,48 @@
 //! [`PolygonLassoTool`]: the Polygonal Lasso, click by click.
 
 use craft_behavior::geometry::{DraftEvent, DraftKind, DraftPoint, DraftReach, OutlineDraft, SelectionOperation};
-use craft_behavior::{CancelReason, Cursor, PointerButton};
+use craft_behavior::{CancelReason, Cursor, CursorBadge, PaintedCursor, PointerButton, PointerGlyph};
 use craft_keymap::Mods;
 use craft_ui::canvas::{CanvasTool, ToolAccess, ToolAction, ToolClaims, ToolContext, ToolKey, ToolPath, ToolPointer};
 use craft_ui::primitives::{Draw, ToolIcon};
 use kurbo::Point;
 
-use super::drag::{InsideDrag, PressRule, drag_kind, moved_selection_snap};
+use super::drag::{InsideDrag, PressRule, SelectSnap, drag_kind, moved_selection_snap};
 use super::lasso::{DraftKey, LassoCursor, apply, begin_inside, cursor, draft_command, outline_access, paint_outline, phase, reach, sample};
 use super::{Place, Report, SelectEvent, SelectPhase, SelectToolPass, SelectionProbe};
 
 /// The Polygonal Lasso: each click adds a vertex; the outline closes into a selection.
 ///
 /// The drawing rules are [`OutlineDraft`]'s with [`DraftKind::Polygonal`]: Shift (without Alt) puts the new vertex in
-/// the nearest of eight directions from the last vertex (not the first vertex), an Alt drag draws freehand. The first
+/// the nearest of eight directions from the last vertex (not the first vertex), an Alt drag draws freehand. A vertex
+/// lands where the button goes up: a drag without Alt carries it from the press to the release, the first vertex too,
+/// and after an Alt part whose Alt was let go the release sets the next vertex. The first
 /// click latches the operation (Alt with nothing selected is New). The outline closes on a click near the first
-/// vertex (3 or more), on a click at the last, on Enter or a double-click. Backspace, Delete or a secondary click
-/// retract the last vertex (the last one cancels): the tool takes the secondary button while an outline is open, so
-/// the app calls nothing and shows no context menu then. Escape cancels, between clicks and during a press alike; a
+/// vertex (3 or more; within 3 screen points of it on both axes, a 7 x 7 square, smaller for an outline under 12
+/// points across so its corners stay vertices), on a click at the last, on Enter or a double-click, and on a Cmd-click
+/// once it has two vertices (the click's point becomes the last vertex). Enter or a double-click with only two vertices
+/// commits them as a line that selects nothing (the app warns for New); with one it cancels. Backspace, Delete or a
+/// secondary click retract the last vertex (the last one cancels): the tool takes the secondary button while an
+/// outline is open, so the app calls nothing and shows no context menu then. Escape cancels, between clicks and during a press alike; a
 /// document change or [`reset`](Self::reset) drops it. While an outline is open, hovering near the canvas edge
 /// scrolls the view toward it (`CanvasTool::autoscrolls_on_hover`).
 ///
-/// Click-driven: a plain press inside the selection places a vertex. Only Cmd drags the selection (pixels; module
-/// docs), and not while an outline is open. A Cmd press outside the selection is `ToolAction::Ignored`.
+/// With no outline open, a press inside the selection drags it as the Lasso's does: a plain press whose operation is
+/// New drags the outline (a click without a drag ends as a zero move, which the app takes as Deselect), Cmd the pixels
+/// (module docs). While an outline is open every press goes to the outline. A Cmd press outside the selection is
+/// `ToolAction::Ignored`.
 ///
 /// While a New outline is open the selection it will replace is hidden: [`replaces_selection`](Self::replaces_selection)
 /// is for the selection overlay's `visible`.
 ///
 /// Vertex history, for an app's Edit › Undo and Redo while the tool owns them: [`undo_vertex`](Self::undo_vertex)
 /// retracts as Backspace does and [`redo_vertex`](Self::redo_vertex) puts the retracted vertices back in order (every
-/// retract counts; a new vertex forgets them). The last outline closed is remembered as it was just before the close
-/// (points, straight segments, operation): after undoing its selection the app calls [`reopen`](Self::reopen) to
-/// carry on drawing it, and [`reclose`](Self::reclose) drops it again for a redo of that selection. The memory lasts
-/// until the next outline begins, another document is active, [`reset`](Self::reset) or
-/// [`forget_closed`](Self::forget_closed); the app decides whether its history still allows a reopen.
+/// retract counts; a new vertex forgets them). The last outline closed (a two-point line included) is remembered as
+/// it was just before the close (points, straight segments, operation): after undoing its selection the app calls
+/// [`reopen`](Self::reopen) to carry on drawing it, and [`reclose`](Self::reclose) drops it again for a redo of that
+/// selection. Escaping a reopened outline keeps the memory. It lasts until the next outline begins or closes, another
+/// document is active, [`reset`](Self::reset) or [`forget_closed`](Self::forget_closed); the app decides whether its
+/// history still allows a reopen.
 #[derive(Clone, Debug)]
 pub struct PolygonLassoTool {
     draft: OutlineDraft,
@@ -43,6 +51,8 @@ pub struct PolygonLassoTool {
     mods: Mods,
     inside: Option<InsideDrag>,
     report: Report,
+    /// What a dragged selection snaps to.
+    snap: SelectSnap,
     /// Retracted vertices, the latest last, each with whether its incoming segment was straight.
     undone: Vec<(Point, bool)>,
     /// The last outline closed, as it was just before the close.
@@ -77,6 +87,7 @@ impl PolygonLassoTool {
             mods: Mods::NONE,
             inside: None,
             report: Report::default(),
+            snap: SelectSnap::ALL,
             undone: Vec::new(),
             closed: None,
             reopened: None,
@@ -86,6 +97,13 @@ impl PolygonLassoTool {
     /// The options bar's operation for outlines begun from now on.
     pub fn operation(&mut self, bar: SelectionOperation) -> &mut Self {
         self.bar = bar;
+        self
+    }
+
+    /// The targets a dragged selection snaps to ([`SelectSnap::moved`]; the tool draws no snapped corners); every kind
+    /// by default, [`SelectSnap::PHOTOSHOP`] for Photoshop's.
+    pub fn snapping(&mut self, snap: SelectSnap) -> &mut Self {
+        self.snap = snap;
         self
     }
 
@@ -141,19 +159,14 @@ impl PolygonLassoTool {
             return false;
         }
         let Some((point, straight)) = self.undone.pop() else { return false };
-        let (mut points, mut indices) = (self.draft.points().to_vec(), self.draft.straight().to_vec());
-        if straight {
-            indices.push(points.len());
-        }
-        points.push(point);
-        self.draft.cancel();
-        self.draft.reopen(points, indices);
-        true
+        // In place, so a Shift or Alt still held from the outline's first press stays latched.
+        self.draft.restore(point, straight).is_some()
     }
 
-    /// Whether [`reopen`](Self::reopen) acts: an outline closed since the last one began, and none is open.
+    /// Whether [`reopen`](Self::reopen) acts: an outline closed since the last one began, and none is open. A reopened
+    /// outline that was then dropped (Escape, its last vertex retracted) counts: it can be reopened again.
     pub fn can_reopen(&self) -> bool {
-        !self.draft.is_open() && self.closed.is_some()
+        !self.draft.is_open() && (self.closed.is_some() || self.reopened.is_some())
     }
 
     /// Opens the last closed outline again as it was just before the close, with its operation, waiting for the next
@@ -162,7 +175,7 @@ impl PolygonLassoTool {
         if !self.can_reopen() {
             return false;
         }
-        let Some(closed) = self.closed.take() else { return false };
+        let Some(closed) = self.closed.take().or_else(|| self.reopened.take()) else { return false };
         if self.draft.reopen(closed.points.clone(), closed.straight.clone()).is_none() {
             return false;
         }
@@ -214,7 +227,7 @@ impl PolygonLassoTool {
     fn take(&mut self, event: Option<DraftEvent>, has_selection: bool, document: u64, before: usize) {
         match &event {
             Some(DraftEvent::Started { .. }) => self.forget_closed(),
-            Some(DraftEvent::Closed { points, straight, .. }) => {
+            Some(DraftEvent::Closed { points, straight, .. } | DraftEvent::ClosedLine { points, straight, .. }) => {
                 let closed = ClosedOutline { points: points.clone(), straight: straight.clone(), operation: self.operation, document };
                 self.closed = Some(closed);
                 self.reopened = None;
@@ -239,10 +252,11 @@ impl PolygonLassoTool {
 }
 
 impl CanvasTool for SelectToolPass<'_, PolygonLassoTool> {
-    /// The reach, the document check, modifier changes to the draft, and the kept keys while an outline is open.
+    /// The reach (the first vertex's a square), the document check, modifier changes to the draft, and the kept keys
+    /// while an outline is open.
     fn each_pass(&mut self, cx: &mut ToolContext<'_>) {
         let (tool, probe) = (&mut *self.tool, self.probe);
-        tool.draft.set_reach(reach(cx));
+        tool.draft.set_reach(reach(cx).square());
         if tool.draft.for_document(probe.document()).is_some() {
             tool.inside = None;
             tool.undone.clear();
@@ -272,8 +286,17 @@ impl CanvasTool for SelectToolPass<'_, PolygonLassoTool> {
         button == PointerButton::Primary || (button == PointerButton::Secondary && self.tool.draft.is_open())
     }
 
+    /// With an outline open, where a click closes it (near the first vertex) and while Cmd is held: the arrow with the
+    /// polygonal lasso icon and the close badge, also under the precise cursor. Otherwise the lassos' shared cursor.
     fn cursor(&self, cx: &ToolContext<'_>) -> Cursor {
         let tool = &*self.tool;
+        if tool.draft.is_open()
+            && let Some(place) = Place::of(cx)
+            && (cx.mods.cmd
+                || cx.pointer.is_some_and(|pointer| tool.draft.near_start(DraftPoint::new(place.doc(pointer.pos), cx.mods, place.zoom()))))
+        {
+            return PaintedCursor::pointer_tool_badged(PointerGlyph::Arrow, ToolIcon::PolygonalLasso.icon(), Some(CursorBadge::Close)).into();
+        }
         let rule = PressRule::Clicks { outline_open: tool.draft.is_open() };
         let shown = LassoCursor {
             icon: ToolIcon::PolygonalLasso,
@@ -286,9 +309,9 @@ impl CanvasTool for SelectToolPass<'_, PolygonLassoTool> {
         cursor(&shown, self.probe, cx)
     }
 
-    /// A secondary press retracts the last vertex (`ToolAction::Done`: no drag follows). Cmd inside the selection with
-    /// no outline open: a pixel drag. Otherwise the click goes to the draft (the first latches the operation); a
-    /// double-click closes.
+    /// A secondary press retracts the last vertex (`ToolAction::Done`: no drag follows). Inside the selection with no
+    /// outline open: an outline drag (plain, New) or a pixel drag (Cmd). Otherwise the click goes to the draft (the first latches the operation); a
+    /// double-click closes, and so does a Cmd-click on an outline of two or more vertices (adding its point first).
     fn press(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) -> ToolAction {
         let (tool, probe) = (&mut *self.tool, self.probe);
         let Some(place) = Place::of(cx) else { return ToolAction::Ignored };
@@ -305,17 +328,24 @@ impl CanvasTool for SelectToolPass<'_, PolygonLassoTool> {
             return ToolAction::Ignored;
         }
         let before = tool.draft.points().len();
-        let event = if open && pointer.clicks >= 2 { tool.draft.close() } else { tool.draft.press(sample(pointer, &place), probe.has_selection()) };
+        let event = if open && pointer.clicks >= 2 {
+            tool.draft.close()
+        } else if open && pointer.mods.cmd && tool.draft.points().len() >= 2 {
+            tool.draft.close_at(sample(pointer, &place))
+        } else {
+            tool.draft.press(sample(pointer, &place), probe.has_selection())
+        };
         tool.take(event, probe.has_selection(), probe.document(), before);
         ToolAction::Claimed
     }
 
-    /// An Alt drag adds freehand points; a selection drag moves.
+    /// An Alt drag adds freehand points, a plain drag carries the pressed vertex; a selection drag moves.
     fn drag(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         let (tool, probe) = (&mut *self.tool, self.probe);
         let Some(place) = Place::of(cx) else { return };
+        let moved = tool.snap.moved;
         if let Some(inside) = tool.inside.as_mut() {
-            if let Some(event) = inside.drag(place.doc(pointer.pos), pointer.mods, place.zoom(), &mut |rect| moved_selection_snap(cx, rect)) {
+            if let Some(event) = inside.drag(place.doc(pointer.pos), pointer.mods, place.zoom(), &mut |rect| moved_selection_snap(cx, rect, moved)) {
                 tool.report.push(event);
             }
             return;
@@ -325,12 +355,14 @@ impl CanvasTool for SelectToolPass<'_, PolygonLassoTool> {
         tool.take(event, probe.has_selection(), probe.document(), before);
     }
 
-    /// Ends an Alt-drag segment or a selection drag; the outline stays open.
+    /// Sets the vertex at the release (after an Alt-drag segment only once Alt is up) or ends a selection drag; the
+    /// outline stays open.
     fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         let (tool, probe) = (&mut *self.tool, self.probe);
         let Some(place) = Place::of(cx) else { return };
+        let moved = tool.snap.moved;
         if let Some(inside) = tool.inside.take() {
-            tool.report.push(inside.end(place.doc(pointer.pos), pointer.mods, place.zoom(), &mut |rect| moved_selection_snap(cx, rect)));
+            tool.report.push(inside.end(place.doc(pointer.pos), pointer.mods, place.zoom(), &mut |rect| moved_selection_snap(cx, rect, moved)));
             return;
         }
         let before = tool.draft.points().len();
